@@ -4845,6 +4845,8 @@ class Dodari:
 
         self.app = None
         self.max_len = 512
+        self.pdf_chunk_size = 50
+        self.pdf_cpu_threads = 12
         if platform.system() == 'Linux':
             self.translate_batch_size = 8
         elif platform.system() == 'Windows':
@@ -4913,6 +4915,18 @@ class Dodari:
         self._click_at = 0
         self._cli_update_lock = threading.Lock()
         self._cli_update_result = None
+
+    def _post_gemma_api(self, payload, timeout):
+        """Transport hook: desktop uses the original OpenAI-compatible endpoint."""
+        return requests.post(self.gemma_api_url, headers={"Content-Type": "application/json"},
+                             json=payload, timeout=timeout)
+
+    def _local_context_limit(self):
+        return int(_dodari_vllm_settings()['max_model_len']) if platform.system() == 'Linux' else None
+
+    def _validate_pdf_conversion(self, result):
+        # Keep desktop behaviour unchanged; notebook mode can reject partial conversions.
+        pass
 
     def _default_translate_workers(self) -> int:
         if platform.system() == 'Linux':
@@ -6050,10 +6064,10 @@ class Dodari:
                                 print(f'[PDF] Cover image extraction failed: {_ce}')
                     print(f'[PDF] Total pages: {total_pages}')
                     _scan_note = f', scan-like pages: {len(_pdf_scan_pages)}' if _pdf_scan_pages else ''
-                    print(f'[PDF] Text layer: {"yes" if _pdf_text_layer else "no"}{_scan_note} — OCR is decided per 50-page section')
+                    print(f'[PDF] Text layer: {"yes" if _pdf_text_layer else "no"}{_scan_note} — OCR is decided per {self.pdf_chunk_size}-page section')
                     print(f'[PDF] Meta — title: {_pdf_meta.get("title","")}, author: {_pdf_meta.get("author","")}')
 
-                    CHUNK_SIZE = 50
+                    CHUNK_SIZE = self.pdf_chunk_size
                     chunk_ranges = [
                         (s, min(s + CHUNK_SIZE - 1, total_pages - 1))
                         for s in range(0, total_pages, CHUNK_SIZE)
@@ -6086,7 +6100,7 @@ class Dodari:
                     target_tags          = list(block_tag_names)
                     WIDE_TABLE_COL_THRESHOLD = 5
 
-                    print(f"\n[PDF] Processing: {file['path']} — Docling CPU (12 threads), {num_chunks} chunks")
+                    print(f"\n[PDF] Processing: {file['path']} — Docling CPU ({self.pdf_cpu_threads} threads), {num_chunks} chunks")
                     progress(0, desc='[PDF] Loading Docling engine...')
 
                     try:
@@ -6101,7 +6115,7 @@ class Dodari:
                             )
                         else:
                             pipeline_options.accelerator_options = AcceleratorOptions(
-                                num_threads=12,
+                                num_threads=self.pdf_cpu_threads,
                                 device=AcceleratorDevice.CPU
                             )
 
@@ -6152,6 +6166,7 @@ class Dodari:
                                     format_options={'pdf': PdfFormatOption(pipeline_options=pipeline_options)}
                                 )
                                 result = converter.convert(conv_path)
+                                self._validate_pdf_conversion(result)
                                 print(f'[PDF chunk] {chunk_label} structure extracted')
 
                                 picture_delete = set()
@@ -6809,12 +6824,7 @@ class Dodari:
             "top_p": 0.95,
         }
         try:
-            response = requests.post(
-                self.gemma_api_url,
-                headers={"Content-Type": "application/json"},
-                json=payload,
-                timeout=120,
-            )
+            response = self._post_gemma_api(payload, timeout=120)
             response.raise_for_status()
             raw = response.json()['choices'][0]['message']['content'].strip()
             return _dodari_strip_translator_notes(raw) or text
@@ -7203,7 +7213,7 @@ class Dodari:
                 f"and never add parenthetical notes of your own.\n\n{numbered_input}"
             )
         try:
-            context_limit = int(_dodari_vllm_settings()['max_model_len']) if platform.system() == 'Linux' else None
+            context_limit = self._local_context_limit()
         except Exception:
             context_limit = None
         batch_max_tokens = _dodari_local_batch_max_tokens(texts, prompt, context_limit)
@@ -7224,12 +7234,7 @@ class Dodari:
         max_retries = 3
         for attempt in range(max_retries):
             try:
-                response = requests.post(
-                    self.gemma_api_url,
-                    headers={"Content-Type": "application/json"},
-                    json=payload,
-                    timeout=batch_timeout,
-                )
+                response = self._post_gemma_api(payload, timeout=batch_timeout)
                 response.raise_for_status()
                 raw = response.json()['choices'][0]['message']['content'].strip()
                 parsed = self._parse_batch_response(raw, len(texts), use_schema)
@@ -7460,7 +7465,7 @@ class Dodari:
                 "max_tokens": 15,
                 "temperature": 0.1,
             }
-            res = requests.post(self.gemma_api_url, json=payload, timeout=5)
+            res = self._post_gemma_api(payload, timeout=5)
             ans = res.json()['choices'][0]['message']['content'].strip()
             for g in _genres:
                 if g in ans:
@@ -7810,8 +7815,7 @@ class Dodari:
             'max_tokens': max_tokens,
             'temperature': 0.3,
         }
-        resp = requests.post(self.gemma_api_url, json=payload,
-                             headers={'Content-Type': 'application/json'}, timeout=60)
+        resp = self._post_gemma_api(payload, timeout=60)
         resp.raise_for_status()
         return resp.json()['choices'][0]['message']['content'].strip()
 
